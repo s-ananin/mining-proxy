@@ -52,28 +52,28 @@ func TestProbeGatesEntryUntilPoolAcceptsWorker(t *testing.T) {
 	}
 	c := NewCommission("fee", 1, 0, time.Minute, 0, NewStats(), WithPoolProbe(probe))
 	defer c.Close()
-	c.takeBudget = 1000
+	setBudget(c, testMiner, 1000)
 
 	// Unknown address: no entry, budget untouched, probe started in background.
-	if c.reserveEntry("fee-pool:3333", 16) {
+	if c.reserveEntry("fee-pool:3333", testMiner, 16) {
 		t.Fatal("entry allowed before probe")
 	}
-	if c.takeBudget != 1000 {
-		t.Fatalf("budget spent on unverified pool: %v", c.takeBudget)
+	if b := budgetOf(c, testMiner); b != 1000 {
+		t.Fatalf("budget spent on unverified pool: %v", b)
 	}
 	waitProbe(t, c, "fee-pool:3333")
-	if !c.reserveEntry("fee-pool:3333", 16) {
+	if !c.reserveEntry("fee-pool:3333", testMiner, 16) {
 		t.Fatal("verified pool refused")
 	}
 
 	// A pool that drops the commission worker is never entered on miner links.
 	allowEntry(c)
-	if c.reserveEntry("foreign:3333", 16) {
+	if c.reserveEntry("foreign:3333", testMiner, 16) {
 		t.Fatal("entry allowed before probe")
 	}
 	waitProbe(t, c, "foreign:3333")
 	allowEntry(c)
-	if c.reserveEntry("foreign:3333", 16) {
+	if c.reserveEntry("foreign:3333", testMiner, 16) {
 		t.Fatal("foreign pool entered after failed probe")
 	}
 	if got := c.Snapshot().PoolChecks["foreign:3333"]; !strings.HasPrefix(got, "denied until") {
@@ -82,10 +82,10 @@ func TestProbeGatesEntryUntilPoolAcceptsWorker(t *testing.T) {
 
 	// The fee pool moved to a new IP: it is verified there without config.
 	allowEntry(c)
-	c.reserveEntry("fee-pool-new-ip:3333", 16)
+	c.reserveEntry("fee-pool-new-ip:3333", testMiner, 16)
 	waitProbe(t, c, "fee-pool-new-ip:3333")
 	allowEntry(c)
-	if !c.reserveEntry("fee-pool-new-ip:3333", 16) {
+	if !c.reserveEntry("fee-pool-new-ip:3333", testMiner, 16) {
 		t.Fatal("new address of the fee pool refused")
 	}
 
@@ -199,33 +199,19 @@ func TestStratumProbe(t *testing.T) {
 	}
 }
 
-func TestCarryCapKeepsDebtAndNoCatchUpBurst(t *testing.T) {
-	stats := NewStats()
-	c := NewCommission("fee", 1, 0, 5*time.Minute, 0, stats)
-	accept := func(work float64) { stats.Result("p", "w", work, true, "") }
+func TestCarryCapNoCatchUpBurst(t *testing.T) {
+	c := NewCommission("fee", 1, 0, 5*time.Minute, 0, NewStats())
 	now := c.windowStart
 
-	// Normal tick: 100 work accepted → batch 1.
-	accept(100)
-	c.iterate(now.Add(5 * time.Minute))
-	nearWork(t, c.takeBudget, 1)
-
-	// Outage: nothing taken for three ticks. The budget never exceeds 1.5 batches.
-	for i := 2; i <= 4; i++ {
-		accept(100)
+	// Outage: nothing is taken for ten ticks of batch 2. The balance never
+	// exceeds the carry limit plus one batch; the rest is forfeited.
+	for i := 1; i <= 10; i++ {
+		acceptShares(c, testMiner, 200, 1)
 		c.iterate(now.Add(time.Duration(i) * 5 * time.Minute))
-		if c.takeBudget > 1.5+1e-9 {
-			t.Fatalf("tick %d: budget %v accumulated beyond 1.5 batches", i, c.takeBudget)
+		if b := budgetOf(c, testMiner); b > 2*(commissionCarryBatches+1)+1e-9 {
+			t.Fatalf("tick %d: budget %v accumulated beyond the carry limit", i, b)
 		}
 	}
-	nearWork(t, c.takeBudget, 1.5)
-	nearWork(t, c.forfeited, 2.5)
-	rep := c.Snapshot()
-	nearWork(t, rep.ChargedPercent, 0)
-
-	// Overshoot debt is carried in full and reduces the next batch.
-	c.takeBudget = -0.4
-	accept(100)
-	c.iterate(now.Add(25 * time.Minute))
-	nearWork(t, c.takeBudget, 0.6)
+	checkAccount(t, c, 10, 20, 10)
+	nearWork(t, c.Snapshot().ChargedPercent, 0)
 }

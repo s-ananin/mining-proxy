@@ -136,7 +136,7 @@ func TestBTCOnlyCommissionGate(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			stats := NewStats()
 			c := NewCommission("fee.worker", 2, 40, 0, 0, stats, WithBTCOnly(), WithCommissionPools(tc.allowed))
-			c.takeBudget = 1
+			setBudget(c, testClient, 1)
 
 			clientConn, minerSide := net.Pipe()
 			defer clientConn.Close()

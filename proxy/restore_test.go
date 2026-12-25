@@ -113,10 +113,9 @@ func TestImmediateMinerRestoreAcrossThreeWindows(t *testing.T) {
 	write(pool, notify("initial"))
 	read(miner, minerReader)
 	job := "initial"
+	key := newAccountKey("miner", "main.worker")
 	for window := 0; window < 3; window++ {
-		c.mu.Lock()
-		c.takeBudget = 1
-		c.mu.Unlock()
+		setBudget(c, key, 16384)
 		c.authMu.Lock()
 		c.lastAuth = time.Time{}
 		c.authMu.Unlock()
@@ -161,16 +160,12 @@ func TestImmediateMinerRestoreAcrossThreeWindows(t *testing.T) {
 		}
 		// Even if another budget is issued during restore, an old-job
 		// submit goes unchanged to the pool, without a new fee authorize.
-		c.mu.Lock()
-		c.takeBudget = 1
-		c.mu.Unlock()
+		setBudget(c, key, 16384)
 		tail := submit(id+1, feeJob)
 		write(miner, tail)
-		c.mu.Lock()
-		remaining := c.takeBudget
-		c.takeBudget = 0
-		c.mu.Unlock()
-		if remaining != 1 {
+		remaining := budgetOf(c, key)
+		setBudget(c, key, 0)
+		if remaining != 16384 {
 			t.Fatal("restore consumed another fee budget")
 		}
 		job = fmt.Sprintf("main-%d", window)

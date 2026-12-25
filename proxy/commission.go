@@ -1,15 +1,13 @@
 // Файл commission.go — «комиссия» за использование инфраструктуры.
 //
-// Бюджет — commission_percent% суммы сложностей принятых обычных шар.
-// Каждая комиссионная шара расходует сложность, с которой её зачтёт пул,
-// поэтому разная сложность ASIC и vardiff комиссии не обесценивают бюджет.
+// Бюджет персональный: у каждой машинки свой счёт (account.go), с неё берётся
+// не более commission_percent% суммы сложностей её же принятых шар.
 // Планировщик выдаёт работу порциями: с фиксированным интервалом либо
 // случайными итерациями в суточном окне. session ограничивает время изъятия.
 // Изъятие использует исходное upstream-соединение и служебную авторизацию;
 // job_id и extranonce сохраняются. После порции восстанавливается майнер.
-// Неотправленная работа возвращается в бюджет; отклонённая работа повторно
-// планируется на следующем тике. Превышение на последнюю зарезервированную
-// шару переносится как отрицательный баланс на следующие тики.
+// Неотправленная работа возвращается на счёт; отклонённая и неотвеченная
+// считается израсходованной и повторно не берётся.
 //
 // Комиссия учитывается в своих счётчиках (/status.commission) и НЕ влияет на
 // totals/workers штатного мониторинга: забранные шары не регистрируются как
@@ -67,13 +65,6 @@ const (
 // срабатывания предохранителя. Переменная (не const), чтобы тесты могли
 // задавать короткую паузу.
 var commissionBreakerCooldown = 10 * time.Minute
-
-// commissionCarryFraction — какая доля бюджета нового тика может прийти из
-// неизрасходованного остатка прошлых тиков. Остаток сверх неё сгорает и
-// повторно не выдаётся: провал изъятия (пул недоступен, шторм реконнектов)
-// не догоняется всплеском, который забрал бы у майнеров больше 1.5x
-// причитающегося за интервал.
-const commissionCarryFraction = 0.5
 
 // poolCommission — счётчики изъятия по конкретному пулу. Нужны, чтобы при
 // работе с несколькими пулами видеть, где комиссия фактически идёт, а где
@@ -166,8 +157,8 @@ type poolBreaker struct {
 // Изъятие идёт НА СОЕДИНЕНИИ МАЙНЕРА: шара, которую забрали, не уходит в
 // реальный пул майнера, а отправляется в тот же upstream с подменённым
 // воркером (params[0]). Так сохраняются job_id и extranonce1 соединения, и
-// шара остаётся валидной для пула. Решения по изъятию принимаются глобально
-// по всем ASIC; бюджет выражен в сумме сложностей шар.
+// шара остаётся валидной для пула. Бюджет у каждой машинки свой и выражен в
+// сумме сложностей шар.
 type Commission struct {
 	mu   sync.Mutex
 	stop chan struct{}
@@ -196,18 +187,18 @@ type Commission struct {
 
 	// Состояние суточного окна.
 	windowStart     time.Time
-	baseWork        float64
 	baseFeeWork     float64
-	baseAccepted    int     // stats.Accepted() в момент начала окна
-	taken           int     // принято комиссионных шар за окно
-	attempts        int     // всего перенаправлено за всё время
-	acceptedCnt     int     // из них принято пулом
-	rejectedCnt     int     // отклонено пулом
-	failedCnt       int     // ошибок перенаправления / недоступности пула
-	iterationsUsed  int     // итераций в текущем окне
-	takeBudget      float64 // оставшаяся сумма сложностей; отрицательное значение — долг
-	budgetIssued    float64 // выдано бюджета за окно (interval-режим, кап на target)
+	baseAccepted    int // stats.Accepted() в момент начала окна
+	taken           int // принято комиссионных шар за окно
+	attempts        int // всего перенаправлено за всё время
+	acceptedCnt     int // из них принято пулом
+	rejectedCnt     int // отклонено пулом
+	failedCnt       int // ошибок перенаправления / недоступности пула
+	iterationsUsed  int // итераций в текущем окне
 	nextIterationAt time.Time
+
+	// accounts — персональные счета машинок за окно (account.go).
+	accounts map[accountKey]*minerAccount
 
 	// Активное окно изъятия текущего интервала (session > 0).
 	sessionStart time.Time
@@ -220,9 +211,10 @@ type Commission struct {
 	workRejected      float64 // work отклонённых пулом
 	acceptedSinceTick float64
 	workSinceTick     float64 // work, изъятый с прошлого тика (сбрасывается в iterate)
+	eligibleSinceTick float64 // принятая облагаемая работа майнеров с прошлого тика
 
 	// forfeited — неизрасходованный бюджет окна, сгоревший по
-	// commissionCarryFraction (не выдаётся повторно).
+	// commissionCarryBatches (не выдаётся повторно).
 	forfeited float64
 
 	// Проверка пулов отдельным соединением (probe.go); probe == nil — выкл.
@@ -330,7 +322,7 @@ func NewCommission(worker string, percent float64, iterationsPerDay int, interva
 		stats:            stats,
 		windowStart:      now,
 		baseAccepted:     stats.Accepted(),
-		baseWork:         stats.AcceptedWork(),
+		accounts:         map[accountKey]*minerAccount{},
 		perPool:          map[string]*poolCommission{},
 		breakers:         map[string]*poolBreaker{},
 		breakerLogs:      map[string]time.Time{},
@@ -415,30 +407,20 @@ func (c *Commission) iterate(now time.Time) time.Time {
 	if !now.Before(c.windowStart.Add(commissionWindow)) {
 		c.windowStart = now
 		c.baseAccepted = c.stats.Accepted()
-		c.baseWork = c.stats.AcceptedWork()
 		c.baseFeeWork = c.workAccepted
 		c.taken = 0
 		c.iterationsUsed = 0
-		c.takeBudget = 0
-		c.budgetIssued = 0
+		c.accounts = map[accountKey]*minerAccount{}
 		c.forfeited = 0
 	}
 	end := c.windowStart.Add(commissionWindow)
 
-	// Фиксированный интервал: каждый тик добираем бюджет до текущего target
-	// = percent% принятой за окно работы. target растёт вместе с работой, поэтому
-	// порция пропорциональна принятой работе, а сумма выданного
-	// за окно бюджета не превышает target (суточный кап на процент).
+	// Фиксированный интервал: каждый тик добираем бюджет каждого счёта до
+	// percent% его принятой за окно работы. Порция пропорциональна работе
+	// машинки, а сумма за окно не превышает её процент.
 	if c.interval > 0 {
-		acceptedToday := c.stats.AcceptedWork() - c.baseWork
-		target := acceptedToday * c.percent / 100
-		batch := target - c.budgetIssued
-		if batch < 0 {
-			batch = 0
-		}
-		c.capCarryLocked(batch)
-		c.takeBudget += batch
-		c.budgetIssued += batch
+		batch := c.issueLocked(1)
+		total := c.accountTotalsLocked()
 		c.iterationsUsed++
 
 		// Окно изъятия на предстоящий интервал: случайное начало,
@@ -454,23 +436,24 @@ func (c *Commission) iterate(now time.Time) time.Time {
 		}
 		if batch > 0 {
 			if c.session > 0 {
-				log.Printf("[COMMISSION] every %s: work budget %.3f (accepted work=%.3f, target=%.3f, issued=%.3f, session %s..%s)",
-					c.interval, batch, acceptedToday, target, c.budgetIssued,
+				log.Printf("[COMMISSION] every %s: work budget %.3f for %d miners (eligible work=%.3f, issued=%.3f, charged=%.3f, forfeited=%.3f, session %s..%s)",
+					c.interval, batch, len(c.accounts), total.work, total.issued, total.charged, c.forfeited,
 					c.sessionStart.Format("15:04:05"), c.sessionEnd.Format("15:04:05"))
 			} else {
-				log.Printf("[COMMISSION] every %s: work budget %.3f (accepted work=%.3f, target=%.3f, issued=%.3f)",
-					c.interval, batch, acceptedToday, target, c.budgetIssued)
+				log.Printf("[COMMISSION] every %s: work budget %.3f for %d miners (eligible work=%.3f, issued=%.3f, charged=%.3f, forfeited=%.3f)",
+					c.interval, batch, len(c.accounts), total.work, total.issued, total.charged, c.forfeited)
 			}
 		}
 		// Report accepted work separately from attempts and unanswered shares.
 		if c.workSinceTick > 0 || c.acceptedSinceTick > 0 {
 			actualTh := c.acceptedSinceTick * diffToHashF / c.interval.Seconds() / 1e12
-			expectedTh := float64(c.billableHashrateLocked()) / 1e12 * c.percent / 100
+			expectedTh := c.eligibleSinceTick * diffToHashF / c.interval.Seconds() / 1e12 * c.percent / 100
 			log.Printf("[COMMISSION] interval sent_work=%.0f accepted_work=%.0f accepted=%.2f TH/s expected=%.2f TH/s (total issued=%.0f accepted=%.0f rejected=%.0f)",
 				c.workSinceTick, c.acceptedSinceTick, actualTh, expectedTh, c.workIssued, c.workAccepted, c.workRejected)
-			c.workSinceTick = 0
-			c.acceptedSinceTick = 0
 		}
+		c.workSinceTick = 0
+		c.acceptedSinceTick = 0
+		c.eligibleSinceTick = 0
 
 		next := c.windowStart.Add(time.Duration(c.iterationsUsed) * c.interval)
 		if !next.After(now) {
@@ -486,17 +469,13 @@ func (c *Commission) iterate(now time.Time) time.Time {
 		return end.Add(time.Minute)
 	}
 
-	acceptedToday := c.stats.AcceptedWork() - c.baseWork
-	target := acceptedToday * c.percent / 100
-	batch := math.Max(0, target-c.budgetIssued) / float64(iterationsLeft)
-	c.capCarryLocked(batch)
-	c.takeBudget += batch
-	c.budgetIssued += batch
+	batch := c.issueLocked(float64(iterationsLeft))
 	c.iterationsUsed++
 	if batch > 0 {
-		log.Printf("[COMMISSION] iteration %d/%d: work budget %.3f (accepted work=%.3f, target=%.3f, taken=%.3f)",
-			c.iterationsUsed, c.iterationsPerDay, batch, acceptedToday,
-			target, c.workAccepted-c.baseFeeWork)
+		total := c.accountTotalsLocked()
+		log.Printf("[COMMISSION] iteration %d/%d: work budget %.3f for %d miners (eligible work=%.3f, issued=%.3f, charged=%.3f, forfeited=%.3f)",
+			c.iterationsUsed, c.iterationsPerDay, batch, len(c.accounts),
+			total.work, total.issued, total.charged, c.forfeited)
 	}
 
 	// Следующая итерация — случайный момент, равномерно размазанный по
@@ -520,38 +499,6 @@ func (c *Commission) iterate(now time.Time) time.Time {
 	}
 	c.nextIterationAt = next
 	return next
-}
-
-// billableHashrateLocked — хешрейт, с которого берётся комиссия: весь поток
-// или, в режиме btcOnly, только пулы с заданиями BTC. Только для логов.
-func (c *Commission) billableHashrateLocked() int64 {
-	rep := c.stats.Report()
-	if !c.btcOnly {
-		return rep.Totals.Hashrate
-	}
-	var hr int64
-	for _, p := range rep.Pools {
-		if p.Coin == coinBTC.String() {
-			hr += p.Hashrate
-		}
-	}
-	return hr
-}
-
-// capCarryLocked ограничивает перенос неизрасходованного бюджета на новый
-// тик долей commissionCarryFraction от его порции. Сгоревший остаток уже
-// учтён в budgetIssued и повторно не выдаётся. Долг (отрицательный бюджет)
-// переносится полностью. Вызывается под c.mu.
-func (c *Commission) capCarryLocked(batch float64) {
-	limit := batch * commissionCarryFraction
-	if c.takeBudget <= limit {
-		return
-	}
-	burnt := c.takeBudget - limit
-	c.forfeited += burnt
-	c.takeBudget = limit
-	log.Printf("[COMMISSION] unspent budget %.0f forfeited (carry limited to %.0f%% of next batch %.0f)",
-		burnt, commissionCarryFraction*100, batch)
 }
 
 // poolLocked возвращает (создавая при необходимости) счётчики по пулу.
@@ -585,9 +532,10 @@ func (c *Commission) poolOpenLocked(pool string, now time.Time) bool {
 	return false
 }
 
-// reserve пытается зарезервировать одну шару под комиссию для соединения к
-// пулу pool. true — бюджет есть: вызывающий должен переписать воркера шары
-// и отправить её в тот же upstream. Потокобезопасно.
+// reserve пытается списать со счёта key одну шару сложностью work для
+// соединения к пулу pool. true — на счёте накоплена вся её стоимость:
+// вызывающий должен переписать воркера шары и отправить её в тот же upstream
+// (или вернуть резерв через refund). Потокобезопасно.
 //
 // Пул с открытым предохранителем (несколько отказов переавторизации подряд)
 // пропускается: бюджет не тратится на пул, который не знает
@@ -595,25 +543,14 @@ func (c *Commission) poolOpenLocked(pool string, now time.Time) bool {
 //
 // Если задано окно изъятия (session > 0), шара забирается только внутри
 // текущего окна; вне окна бюджет не тратится и переносится на следующее окно.
-func (c *Commission) reserve(pool string, difficulty ...float64) bool {
+func (c *Commission) reserve(pool string, key accountKey, work float64) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.reserveLocked(pool, difficulty...)
+	return c.reserveLocked(pool, key, work)
 }
 
-func reservationWork(difficulty []float64) float64 {
-	if len(difficulty) > 0 {
-		return difficulty[0]
-	}
-	return 1
-}
-
-func (c *Commission) reserveLocked(pool string, difficulty ...float64) bool {
-	work := reservationWork(difficulty)
-	if work <= 0 || math.IsNaN(work) || math.IsInf(work, 0) {
-		return false
-	}
-	if c.worker == "" || c.takeBudget <= 0 {
+func (c *Commission) reserveLocked(pool string, key accountKey, work float64) bool {
+	if !c.affordableLocked(key, work) {
 		return false
 	}
 	if c.poolOpenLocked(pool, time.Now()) {
@@ -622,12 +559,24 @@ func (c *Commission) reserveLocked(pool string, difficulty ...float64) bool {
 	if !c.inSessionLocked(time.Now()) {
 		return false
 	}
-	c.takeBudget -= work
+	a := c.accounts[key]
+	a.balance -= work
+	a.charged += work
 	return true
 }
 
+// affordableLocked — накоплена ли на счёте полная стоимость шары. Частичной
+// оплаты и долга нет: иначе машинка отдала бы больше своего процента.
+func (c *Commission) affordableLocked(key accountKey, work float64) bool {
+	if c.worker == "" || work <= 0 || math.IsNaN(work) || math.IsInf(work, 0) {
+		return false
+	}
+	a := c.accounts[key]
+	return a != nil && a.balance >= work
+}
+
 // A busy authorization gate skips entry; it never sleeps in a submit pipe.
-func (c *Commission) reserveEntry(pool string, difficulty ...float64) bool {
+func (c *Commission) reserveEntry(pool string, key accountKey, work float64) bool {
 	c.authMu.Lock()
 	defer c.authMu.Unlock()
 	now := time.Now()
@@ -639,7 +588,7 @@ func (c *Commission) reserveEntry(pool string, difficulty ...float64) bool {
 	if !c.poolVerifiedLocked(pool, now) {
 		return false
 	}
-	if !c.reserveLocked(pool, difficulty...) {
+	if !c.reserveLocked(pool, key, work) {
 		return false
 	}
 	c.lastAuth = now
@@ -647,7 +596,7 @@ func (c *Commission) reserveEntry(pool string, difficulty ...float64) bool {
 }
 
 // Refund unsent work and retry later, rather than reauthorizing on each share.
-func (c *Commission) deferDifficulty(pool string, reservedAt time.Time, difficulty ...float64) {
+func (c *Commission) deferDifficulty(pool string, key accountKey, reservedAt time.Time, work float64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := time.Now()
@@ -661,22 +610,20 @@ func (c *Commission) deferDifficulty(pool string, reservedAt time.Time, difficul
 		c.breakers[pool] = b
 	}
 	b.difficultyRetryAt = retryAt
-	if !reservedAt.Before(c.windowStart) {
-		c.takeBudget += reservationWork(difficulty)
-	}
+	c.refundLocked(key, reservedAt, work)
 	c.failedCnt++
 	c.poolLocked(pool).failed++
 	log.Printf("[COMMISSION] pool=%s difficulty preparation skipped; retry after %s, unsent budget preserved", pool, retryAt.Format(time.RFC3339))
 }
 
-// hasBudget checks whether another commission share can be taken without
-// reserving it. It allows an exhausted session to restore immediately after
+// hasBudget checks whether this miner can afford another commission share
+// without reserving it. It allows an exhausted session to restore immediately after
 // the last share response, before the ASIC finds its next share.
-func (c *Commission) hasBudget(pool string) bool {
+func (c *Commission) hasBudget(pool string, key accountKey, work float64) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := time.Now()
-	return c.worker != "" && c.takeBudget > 0 &&
+	return c.affordableLocked(key, work) &&
 		!c.poolOpenLocked(pool, now) && c.inSessionLocked(now)
 }
 
@@ -856,25 +803,29 @@ type PoolCommissionReport struct {
 
 // CommissionReport — снимок комиссии для /status.commission.
 type CommissionReport struct {
-	Enabled          bool              `json:"enabled"`
-	Worker           string            `json:"worker,omitempty"`
-	Percent          float64           `json:"percent,omitempty"`
-	Interval         string            `json:"interval,omitempty"`
-	Session          string            `json:"session,omitempty"`
-	SessionStart     string            `json:"session_start,omitempty"`
-	SessionEnd       string            `json:"session_end,omitempty"`
-	IterationsPerDay int               `json:"iterations_per_day,omitempty"`
-	Attempts         int               `json:"attempts"`
-	Accepted         int               `json:"accepted"`
-	Rejected         int               `json:"rejected"`
-	Failed           int               `json:"failed"`
-	WorkIssued       float64           `json:"-"`
-	WorkAccepted     float64           `json:"-"`
-	WorkRejected     float64           `json:"-"`
-	EffectivePercent float64           `json:"effective_percent"`
-	ChargedPercent   float64           `json:"charged_percent"`
-	ForfeitedWork    float64           `json:"forfeited_work"`
-	PoolChecks       map[string]string `json:"pool_checks,omitempty"`
+	Enabled          bool    `json:"enabled"`
+	Worker           string  `json:"worker,omitempty"`
+	Percent          float64 `json:"percent,omitempty"`
+	Interval         string  `json:"interval,omitempty"`
+	Session          string  `json:"session,omitempty"`
+	SessionStart     string  `json:"session_start,omitempty"`
+	SessionEnd       string  `json:"session_end,omitempty"`
+	IterationsPerDay int     `json:"iterations_per_day,omitempty"`
+	Attempts         int     `json:"attempts"`
+	Accepted         int     `json:"accepted"`
+	Rejected         int     `json:"rejected"`
+	Failed           int     `json:"failed"`
+	WorkIssued       float64 `json:"-"`
+	WorkAccepted     float64 `json:"-"`
+	WorkRejected     float64 `json:"-"`
+	EffectivePercent float64 `json:"effective_percent"`
+	ChargedPercent   float64 `json:"charged_percent"`
+	ForfeitedWork    float64 `json:"forfeited_work"`
+	// MaxMinerPercent — наибольший charged_percent среди машинок окна: не
+	// должен превышать percent. Miners — счета всех машинок.
+	MaxMinerPercent float64                 `json:"max_miner_percent"`
+	Miners          []MinerCommissionReport `json:"miners,omitempty"`
+	PoolChecks      map[string]string       `json:"pool_checks,omitempty"`
 	// PoolFilter — домены из commission_pools. Пусто — фильтр выключен.
 	PoolFilter []string `json:"pool_filter,omitempty"`
 	// Активность на момент снимка (по открытым соединениям):
@@ -910,7 +861,7 @@ func (c *Commission) Snapshot() CommissionReport {
 		return CommissionReport{Enabled: false}
 	}
 	acceptedToday := c.stats.Accepted() - c.baseAccepted
-	target := (c.stats.AcceptedWork() - c.baseWork) * c.percent / 100
+	total := c.accountTotalsLocked()
 	left := c.iterationsPerDay - c.iterationsUsed
 	if left < 0 {
 		left = 0
@@ -930,9 +881,9 @@ func (c *Commission) Snapshot() CommissionReport {
 		WorkAccepted:     c.workAccepted,
 		WorkRejected:     c.workRejected,
 		AcceptedToday:    acceptedToday,
-		TargetToday:      target,
-		EffectivePercent: workPercent(c.workAccepted-c.baseFeeWork, c.stats.AcceptedWork()-c.baseWork),
-		ChargedPercent:   workPercent(c.budgetIssued-c.forfeited-c.takeBudget, c.stats.AcceptedWork()-c.baseWork),
+		TargetToday:      total.work * c.percent / 100,
+		EffectivePercent: workPercent(c.workAccepted-c.baseFeeWork, total.work),
+		ChargedPercent:   workPercent(total.charged, total.work),
 		ForfeitedWork:    c.forfeited,
 		TakenToday:       c.taken,
 		IterationsUsed:   c.iterationsUsed,
@@ -940,6 +891,10 @@ func (c *Commission) Snapshot() CommissionReport {
 		NextIterationAt:  c.nextIterationAt.Format(time.RFC3339),
 		WindowEnd:        c.windowStart.Add(commissionWindow).Format(time.RFC3339),
 		PoolFilter:       c.poolDomains,
+	}
+	rep.Miners = c.minerReportsLocked()
+	for _, m := range rep.Miners {
+		rep.MaxMinerPercent = math.Max(rep.MaxMinerPercent, m.ChargedPercent)
 	}
 	if c.nextIterationAt.IsZero() {
 		rep.NextIterationAt = ""
@@ -989,8 +944,8 @@ func (c *Commission) Snapshot() CommissionReport {
 	}
 	sort.Slice(rep.Pools, func(i, j int) bool { return rep.Pools[i].Pool < rep.Pools[j].Pool })
 
-	// Активные воркеры и пулы. Порядок блокировок c.mu → stats.mu тот же,
-	// что в billableHashrateLocked.
+	// Активные воркеры и пулы. Порядок блокировок c.mu → stats.mu;
+	// Stats обратных вызовов в Commission не делает.
 	st := c.stats.Report()
 	chargeable := map[string]bool{}
 	for _, p := range st.Pools {
@@ -1031,17 +986,6 @@ func (c *Commission) difficultyRetryStringLocked(pool string, now time.Time) str
 		return b.difficultyRetryAt.Format(time.RFC3339)
 	}
 	return ""
-}
-
-// settleReservation reconciles the estimated work with the pool's fee difficulty.
-// A negative balance is carried to the next tick, bounding overshoot to shares
-// already reserved by concurrent connections. Unsent shares refund the estimate.
-func (c *Commission) settleReservation(at time.Time, reserved, actual float64) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !at.Before(c.windowStart) {
-		c.takeBudget += reserved - actual
-	}
 }
 
 func workPercent(fee, ordinary float64) float64 {

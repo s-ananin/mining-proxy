@@ -233,7 +233,7 @@ func (s *Stats) Submits() int {
 }
 
 // Accepted возвращает число принятых реальным пулом шар. Используется
-// счётчиками мониторинга; бюджет комиссии использует AcceptedWork().
+// счётчиками мониторинга; бюджет комиссии ведётся по счетам машинок (account.go).
 func (s *Stats) Accepted() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -249,7 +249,7 @@ func (s *Stats) Result(pool, worker string, difficulty float64, accepted bool, e
 
 // ResultWork — Result с явным признаком billable: false — шара учитывается
 // в мониторинге (счётчики, хешрейт, средние), но её работа не входит в
-// AcceptedWork, от которой считается бюджет комиссии (не-BTC монеты).
+// AcceptedWork и eligible_ths (не BTC или домен вне commission_pools).
 func (s *Stats) ResultWork(pool, worker string, difficulty float64, accepted bool, errText string, billable bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -260,6 +260,7 @@ func (s *Stats) ResultWork(pool, worker string, difficulty float64, accepted boo
 		s.accepted++
 		if billable {
 			s.acceptedWork += difficulty
+			s.averages.add(now, eligibleAccepted, difficulty)
 		}
 		s.averages.add(now, normalAccepted, difficulty)
 		p.accepted++

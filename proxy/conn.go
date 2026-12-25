@@ -315,16 +315,16 @@ func pipeMinerToPool(clientConn net.Conn, reader *bufio.Reader, dst net.Conn, se
 				eligible = false
 			}
 			if eligible && !se.feeDeniedNow() && !se.restoringMiner() {
+				// Списываем по сложности майнера: столько работы ASIC
+				// отдаёт этой шарой независимо от сложности комиссии.
+				account := newAccountKey(se.source, se.submitWorker(line))
 				reservedWork := se.difficulty()
-				if feeAuth && se.feeDifficulty() > 0 {
-					reservedWork = se.feeDifficulty()
-				}
 				reservedAt := time.Now()
 				reserved := false
 				if feeAuth {
-					reserved = commission.reserve(se.pool, reservedWork)
+					reserved = commission.reserve(se.pool, account, reservedWork)
 				} else if se.feeEntryAllowed() {
-					reserved = commission.reserveEntry(se.pool, reservedWork)
+					reserved = commission.reserveEntry(se.pool, account, reservedWork)
 				}
 				if reserved {
 					// Сначала открываем служебную авторизацию: она
@@ -353,13 +353,6 @@ func pipeMinerToPool(clientConn net.Conn, reader *bufio.Reader, dst net.Conn, se
 					}
 					if err == nil && rewritten != nil {
 						diff := se.markCommissionSubmit(id, feeWorker)
-						chargedWork := diff
-						if chargedWork <= 0 {
-							// Unknown fee work is excluded from stats, but retain the
-							// reservation until the response to avoid unlimited stealing.
-							chargedWork = reservedWork
-						}
-						commission.settleReservation(reservedAt, reservedWork, chargedWork)
 						ack := se.armCommissionAck()
 						instant, avg := commission.countSteal(se.pool, diff)
 						log.Printf("[COMMISSION] шара забрана воркеру %q (пул %s, id %s, diff %g, сложность майнера %g, мгновенно %.2f TH/s, avg %.2f TH/s)",
@@ -375,22 +368,18 @@ func pipeMinerToPool(clientConn net.Conn, reader *bufio.Reader, dst net.Conn, se
 							log.Printf("[COMMISSION] pool=%s submit id=%s response timeout; closing before restore", se.pool, id)
 							return
 						}
-						if !commission.hasBudget(se.pool) || !se.feeEntryAllowed() {
+						if !commission.hasBudget(se.pool, account, se.difficulty()) || !se.feeEntryAllowed() {
 							if !restoreMinerAuth() {
 								return
 							}
 						}
 						continue
 					}
+					commission.refund(account, reservedAt, reservedWork)
+					commission.countFailed(se.pool)
 					if skipped {
-						commission.settleReservation(reservedAt, reservedWork, 0)
-						commission.countFailed(se.pool)
 						se.deferFeeEntry()
 						log.Printf("[COMMISSION] miner=%s pool=%s fee difficulty above miner difficulty; unsent budget preserved, retry in %s", se.source, se.pool, commissionSuggestInterval)
-					}
-					if !skipped {
-						commission.settleReservation(reservedAt, reservedWork, 0)
-						commission.countFailed(se.pool)
 					}
 					// Не удалось — fail-open: шару не трогаем.
 					if feeAuth {

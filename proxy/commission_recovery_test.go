@@ -13,7 +13,7 @@ import (
 func TestCommissionLostWorkDoesNotPausePool(t *testing.T) {
 	c := NewCommission("fee.worker", 1, 40, 0, 0, NewStats())
 	defer c.Close()
-	c.takeBudget = 100
+	setBudget(c, testMiner, 100)
 	se := newSession(c.stats, "bad", "miner", c)
 	se.setDifficulty(16)
 	se.markCommissionSubmit("1", "fee.worker")
@@ -22,7 +22,7 @@ func TestCommissionLostWorkDoesNotPausePool(t *testing.T) {
 	if c.Snapshot().Failed != 1 {
 		t.Fatal("lost share not accounted exactly once")
 	}
-	if !c.reserve("bad", 16) {
+	if !c.reserve("bad", testMiner, 16) {
 		t.Fatal("lost commission work paused the pool")
 	}
 }
@@ -70,7 +70,7 @@ func TestAcceptedCommissionRateExcludesUnansweredAndIdleWork(t *testing.T) {
 func TestCommissionShareSentImmediatelyAfterAuthorize(t *testing.T) {
 	c := NewCommission("fee.worker", 1, 40, 0, 0, NewStats())
 	defer c.Close()
-	c.takeBudget = 100
+	setBudget(c, newAccountKey("miner", "main.worker"), 100)
 	se := newSession(c.stats, "pool", "miner", c)
 	se.authorize("main.worker")
 	se.setDifficulty(16)

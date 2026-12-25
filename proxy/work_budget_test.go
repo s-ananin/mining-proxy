@@ -15,55 +15,47 @@ func nearWork(t *testing.T, got, want float64) {
 	}
 }
 
-func TestWorkBudgetMixedDifficultyAndFeeVardiff(t *testing.T) {
-	stats := NewStats()
-	c := NewCommission("fee", 1, 0, 5*time.Minute, 0, stats)
-	// Many low-difficulty shares must not dilute the value of large shares.
-	for i := 0; i < 100; i++ {
-		stats.Result("a", "small", 16384, true, "")
-	}
-	stats.Result("b", "large", 524288, true, "")
-	stats.Result("b", "large", 524288, false, "reject")
+func TestWorkBudgetChargesMinerDifficulty(t *testing.T) {
+	c := NewCommission("fee", 1, 0, 5*time.Minute, 0, NewStats())
+	acceptShares(c, testMiner, 300, 16384)
 	now := c.windowStart.Add(time.Minute)
 	c.iterate(now)
-	target := (100*16384.0 + 524288) * 0.01
-	nearWork(t, c.takeBudget, target)
-	// Reserve at miner difficulty, then debit only the actual fee difficulty.
+	target := 3 * 16384.0
+	nearWork(t, budgetOf(c, testMiner), target)
+
+	// The pool credits only 8192, the ASIC still spent a 16384 share.
 	at := time.Now()
-	if !c.reserve("a", 524288) {
+	if !c.reserve("a", testMiner, 16384) {
 		t.Fatal("missing budget")
 	}
-	c.settleReservation(at, 524288, 16384)
-	c.countSteal("a", 16384)
-	c.countResult("a", true, 16384, at)
-	nearWork(t, c.takeBudget, target-16384)
-	if !c.reserve("a", 16384) {
+	c.countSteal("a", 8192)
+	c.countResult("a", true, 8192, at)
+	// A rejected share is spent as well and is not re-issued on later ticks.
+	if !c.reserve("a", testMiner, 16384) {
 		t.Fatal("remaining work was lost")
 	}
 	c.countSteal("a", 16384)
 	c.countResult("a", false, 16384, at)
-	if c.hasBudget("a") {
-		t.Fatal("rejected share retried immediately")
+	// An unsent share is refunded.
+	if !c.reserve("a", testMiner, 16384) {
+		t.Fatal("missing third share")
 	}
-	// The miner's rejected share is spent: it is not re-issued on the next tick.
+	c.refund(testMiner, at, 16384)
 	c.iterate(now.Add(5 * time.Minute))
-	nearWork(t, c.takeBudget, target-2*16384)
-	// Unanswered work is charged too and does not count as a rejection.
-	c.lostWork(16384, at)
-	c.iterate(now.Add(10 * time.Minute))
-	nearWork(t, c.takeBudget, target-2*16384)
-	nearWork(t, c.budgetIssued, target)
-	nearWork(t, c.Snapshot().EffectivePercent, 16384/(100*16384.0+524288)*100)
+	nearWork(t, budgetOf(c, testMiner), target-2*16384)
+	rep := c.Snapshot()
+	nearWork(t, rep.EffectivePercent, 8192/(300*16384.0)*100)
+	nearWork(t, rep.ChargedPercent, 2*16384/(300*16384.0)*100)
 }
 
-func TestConcurrentWorkReservationsCarryDebt(t *testing.T) {
+func TestConcurrentReservationsNeverOverdraw(t *testing.T) {
 	c := NewCommission("fee", 1, 0, time.Minute, 0, NewStats())
-	c.takeBudget = 100
+	setBudget(c, testMiner, 100)
 	var wg sync.WaitGroup
 	successes := make(chan bool, 100)
 	for i := 0; i < 100; i++ {
 		wg.Add(1)
-		go func() { defer wg.Done(); successes <- c.reserve("pool", 64) }()
+		go func() { defer wg.Done(); successes <- c.reserve("pool", testMiner, 40) }()
 	}
 	wg.Wait()
 	close(successes)
@@ -76,9 +68,7 @@ func TestConcurrentWorkReservationsCarryDebt(t *testing.T) {
 	if count != 2 {
 		t.Fatalf("reservations=%d, want 2", count)
 	}
-	nearWork(t, c.takeBudget, -28)
-	c.iterate(c.windowStart.Add(time.Minute))
-	nearWork(t, c.takeBudget, -28)
+	nearWork(t, budgetOf(c, testMiner), 20)
 }
 
 func TestLateCommissionResultsDoNotAffectNewWindow(t *testing.T) {
@@ -88,7 +78,10 @@ func TestLateCommissionResultsDoNotAffectNewWindow(t *testing.T) {
 	c.countResult("pool", false, 100, old)
 	c.countResult("pool", true, 100, old)
 	c.lostWork(100, old)
-	nearWork(t, c.budgetIssued, 0)
+	c.refund(testMiner, old, 100)
+	if len(c.accounts) != 0 {
+		t.Fatal("old refund leaked into the new window")
+	}
 	if c.Snapshot().TakenToday != 0 {
 		t.Fatal("old result included in new window")
 	}

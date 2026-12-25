@@ -27,9 +27,9 @@ type pendingShare struct {
 	at             time.Time
 	commission     bool
 	feeDiffUnknown bool
-	feeEstimate    float64
-	// billable — работа шары входит в базу бюджета комиссии. false для
-	// не-BTC соединений в режиме btcOnly (их работа не облагается).
+	// billable — работа шары входит в базу счёта машинки. false для
+	// соединений, с которых комиссия не берётся (не BTC в режиме btcOnly,
+	// домен пула вне commission_pools).
 	billable bool
 }
 
@@ -111,6 +111,15 @@ func (s *session) workerName() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.worker
+}
+
+// submitWorker — имя, под которым обычная шара попадёт в статистику: из
+// самого submit, иначе из authorize. По нему выбирается счёт комиссии.
+func (s *session) submitWorker(line []byte) string {
+	if w := WorkerFromSubmit(line); w != "" {
+		return w
+	}
+	return s.workerName()
 }
 
 // denyFee помечает, что пул отклонил служебную переавторизацию: на этом
@@ -322,9 +331,13 @@ func (s *session) coinAllowsCommission(jobID string) bool {
 }
 
 // billableLocked — входит ли работа шары по заданию jobID в базу бюджета
-// комиссии. В режиме btcOnly: задание известно — решает его монета, иначе
-// текущая монета соединения. Без btcOnly — всегда. Вызывается под s.mu.
+// комиссии: домен пула должен быть разрешён (те же условия, что при изъятии).
+// В режиме btcOnly: задание известно — решает его монета, иначе текущая
+// монета соединения. Вызывается под s.mu.
 func (s *session) billableLocked(jobID string) bool {
+	if !s.commission.allowsPoolDomain(s.poolDomain) {
+		return false
+	}
 	if !s.commission.BTCOnly() {
 		return true
 	}
@@ -439,7 +452,7 @@ func (s *session) markCommissionSubmit(id, worker string) float64 {
 	if s.feeActive {
 		diff = s.feeDiff
 	}
-	s.pending[id] = pendingShare{worker: worker, commission: true, diff: diff, at: time.Now(), feeDiffUnknown: unknown, feeEstimate: s.diff}
+	s.pending[id] = pendingShare{worker: worker, commission: true, diff: diff, at: time.Now(), feeDiffUnknown: unknown}
 	return diff
 }
 
@@ -482,11 +495,8 @@ func (s *session) resolve(resp PoolResponse) bool {
 	if p.commission {
 		if s.commission != nil {
 			if p.feeDiffUnknown {
-				// Keep the reservation charged until the fee difficulty is known.
-				// An unknown result must not repeatedly refund and steal more shares.
-				if p.diff > 0 {
-					s.commission.settleReservation(p.at, p.feeEstimate, p.diff)
-				}
+				// Only statistics are priced here: the miner's account was
+				// already charged at the miner's own difficulty.
 				s.commission.priceUnknownShare(s.pool, p.diff)
 				if p.diff == 0 {
 					log.Printf("[COMMISSION] pool=%s submit id=%s: fee difficulty unknown; work excluded", s.pool, resp.ID)
@@ -508,6 +518,9 @@ func (s *session) resolve(resp PoolResponse) bool {
 		return true
 	}
 	s.stats.ResultWork(s.pool, p.worker, p.diff, resp.Accepted, resp.Error, p.billable)
+	if resp.Accepted && p.billable && s.commission != nil {
+		s.commission.accrue(newAccountKey(s.source, p.worker), p.diff)
+	}
 	return true
 }
 

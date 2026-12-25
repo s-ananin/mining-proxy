@@ -47,7 +47,7 @@ func TestCommissionDisabled(t *testing.T) {
 	if c.Enabled() {
 		t.Error("пустой worker — комиссия должна быть выключена")
 	}
-	if c.reserve("pool:3333") {
+	if c.reserve("pool:3333", testMiner, 1) {
 		t.Error("reserve должен вернуть false при выключенной комиссии")
 	}
 	if c.Snapshot().Enabled {
@@ -60,7 +60,7 @@ func TestCommissionDisabled(t *testing.T) {
 func TestCommissionStealAndCount(t *testing.T) {
 	stats := NewStats()
 	c := NewCommission("test.com", 2, 40, 0, 0, stats)
-	c.takeBudget = 2
+	setBudget(c, testMiner, 2)
 	se := newSession(stats, "pool:3333", "10.0.0.1", c)
 	se.setDifficulty(1)
 	defer se.close()
@@ -68,7 +68,7 @@ func TestCommissionStealAndCount(t *testing.T) {
 	line := []byte(`{"id":7,"method":"mining.submit","params":["w","j","n2","nt","nc"]}`)
 
 	// Шара 1: забрана, пул принял.
-	if !c.reserve("pool:3333") {
+	if !c.reserve("pool:3333", testMiner, 1) {
 		t.Fatal("первый reserve должен выдать бюджет")
 	}
 	rewritten, err := rewriteSubmitWorker(line, c.worker)
@@ -92,7 +92,7 @@ func TestCommissionStealAndCount(t *testing.T) {
 	}
 
 	// Шара 2: забрана, пул отклонил.
-	if !c.reserve("pool:3333") {
+	if !c.reserve("pool:3333", testMiner, 1) {
 		t.Fatal("второй reserve должен выдать бюджет")
 	}
 	se.setDifficulty(4)
@@ -100,7 +100,7 @@ func TestCommissionStealAndCount(t *testing.T) {
 	se.resolve(PoolResponse{ID: "8", Accepted: false, Error: "unknown job id"})
 
 	// Шара 3: бюджет исчерпан — остаётся майнеру.
-	if c.reserve("pool:3333") {
+	if c.reserve("pool:3333", testMiner, 1) {
 		t.Fatal("третий reserve не должен выдавать бюджет")
 	}
 	se.submit("9", "w")
@@ -150,60 +150,42 @@ func TestIntervalProportionalBudget(t *testing.T) {
 
 	now := c.windowStart
 	accept := func(n int) {
-		for i := 0; i < n; i++ {
-			stats.Result("pool:3333", "w", 1, true, "")
-		}
+		acceptShares(c, testMiner, n, 1)
 	}
 
-	// Первый тик: принято 200 → target 2% = 4.
+	// Первый тик: принято 200 → 2% = 4.
 	accept(200)
 	next := c.iterate(now.Add(10 * time.Minute))
-	if c.takeBudget != 4 || c.budgetIssued != 4 {
-		t.Errorf("после 1-го тика budget=%v issued=%v, want 4/4", c.takeBudget, c.budgetIssued)
-	}
+	checkAccount(t, c, 4, 4, 0)
 	if !next.After(now.Add(10 * time.Minute)) {
 		t.Errorf("next = %v, want after 10m", next)
 	}
 
-	// Второй тик: принято ещё 100 (итого 300) → target 6, добираем 2.
-	// Неизрасходованные 4 переносятся только в пределах половины порции (1),
-	// остальное сгорает: провал изъятия не догоняется всплеском.
-	accept(100)
+	// Второй тик: ещё 25 → добираем 0.5. Неизрасходованные 4 переносятся
+	// только в пределах четырёх порций (2), остальное сгорает.
+	accept(25)
 	c.iterate(now.Add(20 * time.Minute))
-	if c.takeBudget != 3 || c.budgetIssued != 6 || c.forfeited != 3 {
-		t.Errorf("после 2-го тика budget=%v issued=%v forfeited=%v, want 3/6/3", c.takeBudget, c.budgetIssued, c.forfeited)
-	}
+	checkAccount(t, c, 2.5, 4.5, 2)
 
-	// Третий тик без новых шар: цель не растёт, порция 0 — остаток сгорает.
+	// Третий тик без новых шар: порция 0, остаётся стоимость одной шары.
 	c.iterate(now.Add(30 * time.Minute))
-	if c.takeBudget != 0 || c.budgetIssued != 6 || c.forfeited != 6 {
-		t.Errorf("без новых шар budget=%v issued=%v forfeited=%v, want 0/6/6", c.takeBudget, c.budgetIssued, c.forfeited)
-	}
-	// Суммарно за окно — не более percent% от принятых.
-	if c.budgetIssued > float64(300)*0.02 {
-		t.Errorf("issued %v превышает 2%% от 300", c.budgetIssued)
-	}
+	checkAccount(t, c, 1, 4.5, 3.5)
 }
 
 func TestIntervalWindowReset(t *testing.T) {
 	stats := NewStats()
 	c := NewCommission("test.com", 2, 0, 10*time.Minute, 0, stats)
-	for i := 0; i < 200; i++ {
-		stats.Result("pool:3333", "w", 1, true, "")
-	}
+	acceptShares(c, testMiner, 200, 1)
 	c.iterate(c.windowStart.Add(10 * time.Minute))
-	if c.budgetIssued != 4 {
-		t.Fatalf("issued = %v, want 4", c.budgetIssued)
-	}
+	checkAccount(t, c, 4, 4, 0)
 
 	old := c.windowStart
 	c.iterate(old.Add(25 * time.Hour))
 	if !c.windowStart.After(old) {
 		t.Fatal("окно не сброшено")
 	}
-	if c.budgetIssued != 0 || c.takeBudget != 0 || c.iterationsUsed != 1 {
-		t.Errorf("после сброса issued=%v budget=%v iters=%v, want 0/0/1",
-			c.budgetIssued, c.takeBudget, c.iterationsUsed)
+	if len(c.accounts) != 0 || c.iterationsUsed != 1 {
+		t.Errorf("после сброса accounts=%v iters=%v, want 0/1", len(c.accounts), c.iterationsUsed)
 	}
 }
 
@@ -221,8 +203,8 @@ func TestCommissionWindowReset(t *testing.T) {
 	if c.iterationsUsed != 1 {
 		t.Errorf("iterations_used после сброса = %v, want 1 (первая итерация нового окна)", c.iterationsUsed)
 	}
-	if c.taken != 0 || c.takeBudget != 0 {
-		t.Errorf("счётчики окна должны обнуляться: taken=%v budget=%v", c.taken, c.takeBudget)
+	if c.taken != 0 || len(c.accounts) != 0 {
+		t.Errorf("счётчики окна должны обнуляться: taken=%v accounts=%v", c.taken, len(c.accounts))
 	}
 }
 
@@ -233,7 +215,7 @@ func TestCommissionWindowReset(t *testing.T) {
 func TestPipeMinerToPoolCommissionSwitch(t *testing.T) {
 	stats := NewStats()
 	c := NewCommission("fee.worker", 2, 40, 0, 0, stats)
-	c.takeBudget = 1
+	setBudget(c, testClient, 1)
 
 	clientConn, minerSide := net.Pipe()
 	defer clientConn.Close()
@@ -329,7 +311,7 @@ func TestPipeMinerToPoolCommissionSwitch(t *testing.T) {
 func TestFeeDifficultyNotLeakedToMiner(t *testing.T) {
 	stats := NewStats()
 	c := NewCommission("fee.worker", 2, 40, 0, 0, stats)
-	c.takeBudget = 1
+	setBudget(c, testClient, 512)
 
 	// Четыре пайпа: майнер→прокси, прокси→пул, пул→прокси, прокси→майнер.
 	clientConn, minerIn := net.Pipe()
@@ -488,33 +470,33 @@ func TestCommissionWorkCountedAtFeeDifficulty(t *testing.T) {
 func TestCommissionSessionGatesReserve(t *testing.T) {
 	stats := NewStats()
 	c := NewCommission("fee.worker", 2, 0, 30*time.Minute, 20*time.Minute, stats)
-	c.takeBudget = 5
+	setBudget(c, testMiner, 5)
 
 	now := time.Now()
 	// Окно активно сейчас.
 	c.sessionStart = now.Add(-time.Minute)
 	c.sessionEnd = now.Add(time.Minute)
-	if !c.reserve("pool:3333") {
+	if !c.reserve("pool:3333", testMiner, 1) {
 		t.Fatal("внутри окна reserve должен вернуть true")
 	}
-	if c.takeBudget != 4 {
-		t.Errorf("takeBudget = %v, want 4", c.takeBudget)
+	if budgetOf(c, testMiner) != 4 {
+		t.Errorf("takeBudget = %v, want 4", budgetOf(c, testMiner))
 	}
 
 	// Окно ещё не началось.
 	c.sessionStart = now.Add(time.Minute)
 	c.sessionEnd = now.Add(2 * time.Minute)
-	if c.reserve("pool:3333") {
+	if c.reserve("pool:3333", testMiner, 1) {
 		t.Fatal("до начала окна reserve должен вернуть false")
 	}
-	if c.takeBudget != 4 {
-		t.Errorf("вне окна бюджет не должен тратиться: takeBudget = %v", c.takeBudget)
+	if budgetOf(c, testMiner) != 4 {
+		t.Errorf("вне окна бюджет не должен тратиться: takeBudget = %v", budgetOf(c, testMiner))
 	}
 
 	// Окно уже закончилось.
 	c.sessionStart = now.Add(-2 * time.Minute)
 	c.sessionEnd = now.Add(-time.Minute)
-	if c.reserve("pool:3333") {
+	if c.reserve("pool:3333", testMiner, 1) {
 		t.Fatal("после окна reserve должен вернуть false")
 	}
 }
@@ -624,16 +606,16 @@ func TestCommissionBreaker(t *testing.T) {
 	defer func() { commissionBreakerCooldown = saved }()
 
 	c := NewCommission("fee.worker", 5, 40, 0, 0, NewStats())
-	c.takeBudget = 100
+	setBudget(c, testMiner, 100)
 
 	// Отказы на один пул, но другой пул не задет.
 	for i := 0; i < commissionBreakerDenies; i++ {
 		c.reportDeny("bad:3333")
 	}
-	if c.reserve("bad:3333") {
+	if c.reserve("bad:3333", testMiner, 1) {
 		t.Fatal("пул с открытым breaker не должен получать бюджет")
 	}
-	if !c.reserve("good:3333") {
+	if !c.reserve("good:3333", testMiner, 1) {
 		t.Fatal("другой пул должен получать бюджет")
 	}
 	if rep := c.Snapshot(); !rep.Pools[0].BreakerOpen {
@@ -646,12 +628,12 @@ func TestCommissionBreaker(t *testing.T) {
 	for i := 0; i < commissionBreakerDenies; i++ {
 		c.reportDeny("good:3333")
 	}
-	if c.reserve("good:3333") {
+	if c.reserve("good:3333", testMiner, 1) {
 		t.Fatal("после повторных отказов breaker должен открыться")
 	}
 
 	time.Sleep(commissionBreakerCooldown + 10*time.Millisecond)
-	if !c.reserve("bad:3333") {
+	if !c.reserve("bad:3333", testMiner, 1) {
 		t.Fatal("после cooldown пул должен снова получать бюджет")
 	}
 }
@@ -661,9 +643,7 @@ func TestCommissionBreaker(t *testing.T) {
 func TestPipeMinerToPoolFeeWorker(t *testing.T) {
 	stats := NewStats()
 	c := NewCommission("feeworker", 2, 0, 10*time.Minute, 0, stats)
-	for i := 0; i < 200; i++ {
-		stats.Result("pool:3333", "w", 1, true, "")
-	}
+	acceptShares(c, testClient, 200, 1)
 	c.iterate(c.windowStart.Add(10 * time.Minute))
 
 	clientConn, minerSide := net.Pipe()
@@ -721,7 +701,7 @@ func TestPipeMinerToPoolFeeWorker(t *testing.T) {
 func TestCommissionSuggestDifficulty(t *testing.T) {
 	stats := NewStats()
 	c := NewCommission("fee.worker", 2, 40, 0, 0, stats)
-	c.takeBudget = 16 + 16
+	setBudget(c, testClient, 2*16384)
 
 	clientConn, minerIn := net.Pipe()
 	defer clientConn.Close()
@@ -827,7 +807,7 @@ func TestCommissionSuggestDifficulty(t *testing.T) {
 func TestCommissionNoSuggestWhenPoolKeepsDifficulty(t *testing.T) {
 	stats := NewStats()
 	c := NewCommission("fee.worker", 2, 40, 0, 0, stats)
-	c.takeBudget = 1
+	setBudget(c, testClient, 16384)
 
 	clientConn, minerIn := net.Pipe()
 	defer clientConn.Close()
@@ -905,18 +885,15 @@ func TestCommissionFirstShareDifficultyAccounting(t *testing.T) {
 			defer se.close()
 			se.setDifficulty(524288)
 			se.setFeeActive(true)
-			c.mu.Lock()
-			c.takeBudget = 524288
-			c.mu.Unlock()
-			at := time.Now()
-			if !c.reserve(se.pool, 524288) {
+			key := newAccountKey("miner", "main.worker")
+			setBudget(c, key, 524288)
+			if !c.reserve(se.pool, key, 524288) {
 				t.Fatal("missing reservation")
 			}
 			diff := se.markCommissionSubmit("1", "fee.worker")
 			if diff != 0 {
 				t.Fatalf("unknown difficulty inherited miner value: %g", diff)
 			}
-			c.settleReservation(at, 524288, 524288)
 			c.countSteal(se.pool, diff)
 			if announced > 0 {
 				se.setFeeDiff(announced)
@@ -924,13 +901,11 @@ func TestCommissionFirstShareDifficultyAccounting(t *testing.T) {
 				se.setFeeDiff(16384)
 			}
 			se.resolve(PoolResponse{ID: "1", Accepted: true})
-			wantBudget := 524288 - announced
-			if announced == 0 {
-				wantBudget = 0
-			}
+			// The ASIC spent a full 524288 share, whatever the pool credited.
+			budget := budgetOf(c, key)
 			c.mu.Lock()
-			if c.workAccepted != announced || c.workIssued != announced || c.takeBudget != wantBudget || c.acceptedCnt != 1 || c.attempts != 1 {
-				t.Errorf("accepted=%g issued=%g budget=%g acceptedCount=%d attempts=%d", c.workAccepted, c.workIssued, c.takeBudget, c.acceptedCnt, c.attempts)
+			if c.workAccepted != announced || c.workIssued != announced || budget != 0 || c.acceptedCnt != 1 || c.attempts != 1 {
+				t.Errorf("accepted=%g issued=%g budget=%g acceptedCount=%d attempts=%d", c.workAccepted, c.workIssued, budget, c.acceptedCnt, c.attempts)
 			}
 			c.mu.Unlock()
 			stats.mu.Lock()

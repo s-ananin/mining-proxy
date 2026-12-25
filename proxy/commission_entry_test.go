@@ -13,7 +13,8 @@ func TestCommissionEntryDoesNotQueueOrdinaryShares(t *testing.T) {
 			stats := NewStats()
 			c := NewCommission("fee.worker", 1, 40, 0, 0, stats)
 			defer c.Close()
-			c.takeBudget = 6
+			key := newAccountKey("miner", "main.worker")
+			setBudget(c, key, 16384)
 			se := newSession(stats, "pool", "miner", c)
 			defer se.close()
 			se.authorize("main.worker")
@@ -70,12 +71,10 @@ func TestCommissionEntryDoesNotQueueOrdinaryShares(t *testing.T) {
 			if !se.resolve(PoolResponse{ID: "1", Accepted: true}) {
 				t.Fatal("missing pending submit")
 			}
-			c.mu.Lock()
-			budget := c.takeBudget
-			c.mu.Unlock()
-			want := float64(6)
+			budget := budgetOf(c, key)
+			want := float64(16384)
 			if scenario == "lower_diff_backoff" {
-				want = 6 - 8192
+				want = 0 // charged at the miner's difficulty, not at 8192
 			}
 			if budget != want {
 				t.Fatalf("budget=%v, want %v", budget, want)
@@ -87,21 +86,21 @@ func TestCommissionEntryDoesNotQueueOrdinaryShares(t *testing.T) {
 func TestDifficultyDeferralPreservesBudgetAndExpires(t *testing.T) {
 	c := NewCommission("fee.worker", 1, 0, 5*time.Minute, 0, NewStats())
 	defer c.Close()
-	c.takeBudget = 6
+	setBudget(c, testMiner, 6)
 	c.nextIterationAt = time.Now().Add(5 * time.Minute)
 	reservedAt := time.Now()
-	if !c.reserve("pool") {
+	if !c.reserve("pool", testMiner, 1) {
 		t.Fatal("cannot reserve initial attempt")
 	}
-	c.deferDifficulty("pool", reservedAt)
-	if c.takeBudget != 6 {
+	c.deferDifficulty("pool", testMiner, reservedAt, 1)
+	if budgetOf(c, testMiner) != 6 {
 		t.Fatal("unsent budget lost")
 	}
-	if c.reserveEntry("pool") || c.hasBudget("pool") {
+	if c.reserveEntry("pool", testMiner, 1) || c.hasBudget("pool", testMiner, 1) {
 		t.Fatal("deferred pool kept reauthorizing")
 	}
 	c.reportAuthOK("pool")
-	if c.reserve("pool") {
+	if c.reserve("pool", testMiner, 1) {
 		t.Fatal("late auth reply cleared difficulty pause")
 	}
 	report := c.Snapshot()
@@ -111,10 +110,10 @@ func TestDifficultyDeferralPreservesBudgetAndExpires(t *testing.T) {
 	c.mu.Lock()
 	c.breakers["pool"].difficultyRetryAt = time.Now().Add(-time.Second)
 	c.mu.Unlock()
-	if !c.reserveEntry("pool") {
+	if !c.reserveEntry("pool", testMiner, 1) {
 		t.Fatal("pool stayed disabled after pause")
 	}
-	if c.takeBudget != 5 {
+	if budgetOf(c, testMiner) != 5 {
 		t.Fatal("retry did not use preserved budget")
 	}
 }
